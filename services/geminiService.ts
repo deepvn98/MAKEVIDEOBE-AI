@@ -5,6 +5,7 @@ import { Character, VeoScenePrompt, UserProfile } from "../types";
 //Point to the local Node.js automation proxy
 const BACKEND_URL = 'http://localhost:3001/api/generate-video';
 const BACKEND_CANCEL_URL = 'http://localhost:3001/api/cancel-video';
+const BACKEND_CLOSE_SESSION_URL = 'http://localhost:3001/api/close-session';
 
 // --- API Key Logic ---
 let manualApiKey: string | null = localStorage.getItem('GEMINI_API_KEY');
@@ -40,7 +41,7 @@ export const addUserProfile = (name: string, cookie: string): UserProfile => {
         name: name || `Account ${userProfiles.length + 1}`,
         cookie: cookie,
         createdAt: Date.now(),
-        avatar: `https://api.dicebear.com/7.x/avataaars/svg?seed=${name}` // Random avatar
+        avatar: `https://api.dicebear.com/7.x/avataaars/svg?seed=${name}` 
     };
     userProfiles = [...userProfiles, newProfile];
     localStorage.setItem('USER_PROFILES', JSON.stringify(userProfiles));
@@ -325,13 +326,26 @@ export const cancelVideoGeneration = async (requestId: string): Promise<void> =>
     }
 };
 
+export const closeSession = async (projectId: string): Promise<void> => {
+     try {
+        await fetch(BACKEND_CLOSE_SESSION_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ projectId })
+        });
+    } catch (e) {
+        console.error("Failed to close session", e);
+    }
+}
+
 export const generateVideo = async (
     prompt: string, 
     aspectRatio: string = '16:9', 
     profileId: string,
     model: string = 'veo-3.1-fast',
     outputCount: string = '1',
-    requestId?: string
+    requestId?: string,
+    projectId?: string
 ): Promise<string | null> => {
   const profile = getProfileById(profileId);
   if (!profile || !profile.cookie) throw new Error("Profile không hợp lệ hoặc chưa được chọn.");
@@ -340,21 +354,26 @@ export const generateVideo = async (
   const currentRequestId = requestId || `req-${Date.now()}`;
 
   try {
-      console.log(`Generating Video via Automation Backend with Profile: ${profile.name} [ID: ${currentRequestId}]...`);
+      console.log(`Generating Video via Automation Backend with Profile: ${profile.name} [ID: ${currentRequestId}] [Project: ${projectId || 'NONE'}]...`);
       
+      const bodyPayload = {
+          prompt: prompt,
+          aspect_ratio: aspectRatio,
+          num_outputs: outputCount,
+          model: model,
+          cookies: safeCookies,
+          requestId: currentRequestId,
+          // IMPORTANT: Convert undefined/null to actual null to ensure JSON key is preserved if needed,
+          // OR filter it. But here we force string if exists to be safe.
+          projectId: projectId ? String(projectId) : undefined 
+      };
+
       const response = await fetch(BACKEND_URL, { 
           method: 'POST',
           headers: {
               'Content-Type': 'application/json'
           },
-          body: JSON.stringify({
-              prompt: prompt,
-              aspect_ratio: aspectRatio,
-              num_outputs: outputCount,
-              model: model,
-              cookies: safeCookies,
-              requestId: currentRequestId
-          })
+          body: JSON.stringify(bodyPayload)
       });
 
       // Handle Errors

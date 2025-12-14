@@ -1,0 +1,5 @@
+{
+  "name": "MakeVideoBE AI",
+  "description": "An AI video generation platform with a familiar chat-style interface powered by Google Gemini Veo.",
+  "requestFramePermissions": []
+}

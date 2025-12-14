@@ -7,7 +7,7 @@ const path = require('path');
 const os = require('os');
 const fs = require('fs');
 
-// --- SERVER AUTOMATION (PERSISTENT SESSION - V17.2 - FULL SETTINGS) ---
+// --- SERVER AUTOMATION (PERSISTENT SESSION - V17.15 - DROPDOWN FIX) ---
 const server = express();
 const PORT = 3001;
 const LABS_FLOW_URL = 'https://labs.google/fx/vi/tools/flow';
@@ -73,7 +73,6 @@ server.post('/api/close-session', async (req, res) => {
 server.post('/api/generate-video', async (req, res) => {
   const { prompt, cookies, aspect_ratio, model, num_outputs, requestId, projectId } = req.body; 
   
-  // Explicitly check projectId validity. It must be a non-empty string to be persistent.
   const sessionKey = (projectId && projectId.trim().length > 0) ? projectId : requestId;
   const isPersistent = (projectId && projectId.trim().length > 0);
   
@@ -157,227 +156,321 @@ server.post('/api/generate-video', async (req, res) => {
 
     // 2. AUTOMATION LOGIC
     const sessionState = activeSessions.get(sessionKey);
-    // Force setup if new session OR if it hasn't been setup yet
     const needSetup = isNewSession || !sessionState.isSetup;
-
     const alreadySeenVideos = sessionState.seenVideos || [];
 
     const result = await page.evaluate(async (textToType, ratioTarget, modelName, targetCount, doSetup, seenUrls) => {
         const sleep = (ms) => new Promise(r => setTimeout(r, ms));
         const log = (msg) => console.log(`[AUTO] ${msg}`);
         const norm = (str) => (str || '').toLowerCase().trim();
-        
-        console.log(`--- AUTOMATION V17.2 START (Setup: ${doSetup}) ---`);
 
-        // DOM Helpers
-        function isVisible(elem) {
-            if (!elem) return false;
-            const rect = elem.getBoundingClientRect();
-            return rect.width > 0 && rect.height > 0 && rect.top >= 0 && window.getComputedStyle(elem).visibility !== 'hidden';
-        }
+        // IMPROVED IS_VISIBLE: Does not rely on offsetParent
+        const isVisible = (el) => {
+            if (!el) return false;
+            const style = window.getComputedStyle(el);
+            if (style.display === 'none') return false;
+            if (style.visibility === 'hidden') return false;
+            if (style.opacity === '0') return false;
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+        };
 
-        function findAllDeep(tagName, root = document.body, list = []) {
+        console.log(`--- AUTOMATION V17.15 DROPDOWN FIX (Setup: ${doSetup}) ---`);
+
+        function deepAll(root = document.body, out = []) {
             const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-            let node;
-            while(node = walker.nextNode()) {
-                if (node.tagName === tagName || tagName === '*') list.push(node);
-                if (node.shadowRoot) findAllDeep(tagName, node.shadowRoot, list);
+            let n;
+            while (n = walker.nextNode()) {
+                out.push(n);
+                if (n.shadowRoot) deepAll(n.shadowRoot, out);
             }
-            return list;
+            return out;
         }
-        
-        function findElementByText(tagName, textList) {
-            const all = findAllDeep(tagName).filter(isVisible);
-            return all.find(el => {
-                const t = norm(el.innerText);
-                const aria = norm(el.getAttribute('aria-label'));
-                return textList.some(k => t.includes(k) || aria.includes(k));
+
+        // ================= CLICK NEW PROJECT =================
+        function findNewProjectButton() {
+            const allNodes = deepAll().filter(isVisible);
+            return allNodes.find(el => {
+                if (el.tagName !== 'BUTTON' && el.getAttribute('role') !== 'button') return false;
+                const html = (el.innerHTML || '').toLowerCase();
+                const text = (el.innerText || '').toLowerCase().trim();
+                
+                if (text.includes('dự án mới') || text.includes('new project')) return true;
+                if (html.includes('add_2')) return true;
+                return false;
             });
         }
 
-        // --- SETTINGS CONFIGURATION LOGIC ---
-        async function configureSettings(ratio, model, count) {
-            log(`Configuring Settings: Ratio=${ratio}, Model=${model}, Count=${count}`);
-            
-            // 1. Find Settings Button (Slider Icon)
-            // It is usually near the input or top right of the input box area
-            // Look for aria-label "Settings" or "Cài đặt" or icon 'tune'
-            const allBtns = findAllDeep('BUTTON').concat(findAllDeep('DIV', document.body, [])).filter(isVisible);
-            let settingsBtn = allBtns.find(b => {
-                const aria = norm(b.getAttribute('aria-label'));
-                const icon = b.querySelector('svg'); 
-                const iconHtml = icon ? icon.innerHTML : '';
-                // 'tune' icon path usually distinctive, or rely on label
-                return aria.includes('setting') || aria.includes('cài đặt') || aria.includes('tùy chọn');
-            });
-
-            // Fallback: finding specific 'tune' icon via SVG path if label fails?
-            // Usually Labs has good aria-labels.
-            
-            if (!settingsBtn) {
-                 log("Settings button not found by label. Trying to find 'Veo' pill to open settings.");
-                 // Sometimes clicking the model name pill opens settings
-                 settingsBtn = allBtns.find(b => norm(b.innerText).includes('veo'));
-            }
-
-            if (settingsBtn) {
-                log("Found Settings button/pill. Clicking...");
-                settingsBtn.click();
-                await sleep(1500); // Wait for popover
-                
-                // 2. Select Ratio
-                if (ratio) {
-                    const ratioMap = { '16:9': '16:9', '9:16': '9:16', '1:1': '1:1' };
-                    const targetRatio = ratioMap[ratio];
-                    if (targetRatio) {
-                        const allDivs = findAllDeep('DIV').filter(isVisible);
-                        // Find a div/button containing the ratio text
-                        const ratioOption = allDivs.find(d => norm(d.innerText) === targetRatio);
-                        if (ratioOption) {
-                            log(`Clicking Ratio: ${targetRatio}`);
-                            ratioOption.click();
-                            await sleep(500);
-                        }
-                    }
-                }
-
-                // 3. Select Model
-                // 'veo-3.1-fast' or 'veo-3.1-quality'
-                if (model) {
-                     const isFast = model.includes('fast');
-                     const modelKeyword = isFast ? 'fast' : 'quality'; // Keyword to look for (e.g., "Fast", "Nhanh", "Chất lượng")
-                     // Vietnamese keywords: "Nhanh" (Fast), "Chất lượng cao" (Quality)
-                     
-                     const allDivs = findAllDeep('DIV').filter(isVisible);
-                     // Look for container with "Veo 3.1" AND the keyword
-                     const modelOption = allDivs.find(d => {
-                         const t = norm(d.innerText);
-                         return t.includes('veo') && (t.includes(modelKeyword) || (isFast && t.includes('nhanh')));
-                     });
-                     
-                     if (modelOption) {
-                         log(`Clicking Model: ${model}`);
-                         modelOption.click();
-                         await sleep(500);
-                     }
-                }
-                
-                // 4. Select Count
-                if (count) {
-                    const countStr = String(count); // "1", "2", ...
-                    // Usually simple circular buttons with numbers or "x1", "x2"
-                    const allDivs = findAllDeep('DIV').filter(isVisible);
-                    // Find exactly the number
-                    const countOption = allDivs.find(d => {
-                         const t = d.innerText.trim();
-                         return t === countStr || t === `x${countStr}`;
-                    });
-                     if (countOption) {
-                         log(`Clicking Count: ${count}`);
-                         countOption.click();
-                         await sleep(500);
-                     }
-                }
-
-                // 5. Close Settings (Click backdrop or close button)
-                // Just clicking body usually works if it's a popover
-                document.body.click();
-                await sleep(500);
-
-            } else {
-                log("Warning: Could not find Settings button.");
-            }
-        }
-
-        await sleep(1000);
-
-        // --- STEP A: INITIAL SETUP ---
-        // Only run if this is a fresh session or explicitly requested
         if (doSetup) {
-            // 1. Click New Project
-            let newProjectBtn = findElementByText('BUTTON', ['new project', 'dự án mới']);
-            if (newProjectBtn) {
-                log('Setup: Clicking New Project...');
-                newProjectBtn.click();
-                await sleep(2000);
+            const allNodes = deepAll().filter(isVisible);
+            const inEditor = allNodes.some(el => {
+                if (el.tagName !== 'BUTTON' && el.getAttribute('role') !== 'button') return false;
+                const icon = el.querySelector('i');
+                return icon && icon.innerText.trim() === 'tune';
+            });
+
+            if (!inEditor) {
+                log('Not in Editor. searching New Project button...');
+                let newProjectBtn = null;
+                for(let i=0; i<20; i++) {
+                     newProjectBtn = findNewProjectButton();
+                     if(newProjectBtn) break;
+                     await sleep(500);
+                }
+
+                if (newProjectBtn) {
+                    log(`✅ Found 'New Project'. Clicking...`);
+                    newProjectBtn.click();
+                    await sleep(4000); 
+                } else {
+                    log('⚠️ New Project button not found.');
+                }
+            } else {
+                log('Already in Editor.');
             }
             
-            // 2. Configure Settings (CRITICAL FIX)
             await configureSettings(ratioTarget, modelName, targetCount);
         }
 
-        // --- STEP B: INPUT & GENERATE ---
-        
-        let inputEl = null;
-        for(let i=0; i<10; i++) {
-            const inputs = findAllDeep('TEXTAREA').filter(isVisible);
-            if (inputs.length > 0) inputEl = inputs[inputs.length - 1]; 
-            if(inputEl) break;
-            await sleep(500);
+        // ================= SETTINGS LOGIC (EXACT DOM BASED) =================
+        async function configureSettings(ratio, model, count) {
+            log(`Configuring Settings: Ratio=${ratio}, Model=${model}, Count=${count}`);
+
+            const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+            // ---------- HELPERS ----------
+            const isVisible = (el) => {
+                if (!el) return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            };
+
+            const click = async (el) => {
+                el.scrollIntoView({ block: 'center' });
+                el.click();
+                await sleep(600);
+            };
+
+            // ---------- 1️⃣ OPEN SETTINGS (tune button) ----------
+            let settingsBtn = null;
+            for (let i = 0; i < 10; i++) {
+                settingsBtn = Array.from(document.querySelectorAll('button'))
+                    .find(b =>
+                        isVisible(b) &&
+                        b.querySelector('i')?.innerText.trim() === 'tune'
+                    );
+                if (settingsBtn) break;
+                await sleep(500);
+            }
+
+            if (!settingsBtn) {
+                log('❌ Settings button not found');
+                return;
+            }
+
+            log('✅ Open Settings');
+            await click(settingsBtn);
+
+            // ---------- 2️⃣ WAIT SETTINGS PANEL (STABLE) ----------
+            let settingsRoot = null;
+            for (let i = 0; i < 15; i++) {
+                const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [data-state="open"]'));
+                settingsRoot = dialogs.find(d =>
+                    d.querySelector('button[role="combobox"]')
+                );
+                if (settingsRoot && isVisible(settingsRoot)) break;
+                await sleep(300);
+            }
+
+            if (!settingsRoot) {
+                log('❌ Settings panel not visible');
+                return { error: 'SETTINGS_NOT_VISIBLE' };
+            }
+
+            // ---------- 3️⃣ FIND COMBOBOXES BY LABEL ----------
+            const findComboByLabel = (labelText) => {
+                const buttons = Array.from(settingsRoot.querySelectorAll('button[role="combobox"]'));
+                return buttons.find(btn =>
+                    btn.innerText.toLowerCase().includes(labelText.toLowerCase())
+                );
+            };
+
+            const ratioBox = findComboByLabel('Tỷ lệ');
+            const countBox = findComboByLabel('Câu trả lời');
+            const modelBox = findComboByLabel('Mô hình');
+
+            // ---------- 4️⃣ OPTION PICKER ----------
+            async function pickOption(comboBtn, keywords, label) {
+                if (!comboBtn) {
+                    log(`❌ ${label} combobox not found`);
+                    return;
+                }
+
+                await click(comboBtn);
+
+                let options = [];
+                for (let i = 0; i < 10; i++) {
+                    const popups = Array.from(
+                        document.querySelectorAll('[data-radix-popper-content-wrapper]')
+                    );
+
+                    options = popups.flatMap(p =>
+                        Array.from(p.querySelectorAll('[role="option"], div, li'))
+                    ).filter(el => {
+                        if (!isVisible(el)) return false;
+                        const txt = el.innerText.toLowerCase();
+                        return keywords.some(k => txt.includes(k));
+                    });
+
+                    if (options.length > 0) break;
+                    await sleep(300);
+                }
+
+                const opt = options[0];
+
+                if (opt) {
+                    log(`✅ ${label}: ${opt.innerText}`);
+                    await click(opt);
+                } else {
+                    log(`❌ ${label} option not found`);
+                    document.body.click();
+                    await sleep(300);
+                }
+            }
+
+            async function pickCountOption(comboBtn, count) {
+                if (!comboBtn) {
+                    log(`❌ Count combobox not found`);
+                    return;
+                }
+
+                await click(comboBtn);
+
+                let options = [];
+                for (let i = 0; i < 10; i++) {
+                    const popups = Array.from(
+                        document.querySelectorAll('[data-radix-popper-content-wrapper]')
+                    );
+
+                    options = popups.flatMap(p =>
+                        Array.from(p.querySelectorAll('[role="option"], div, li'))
+                    ).filter(el => {
+                        if (!isVisible(el)) return false;
+                        const txt = el.innerText.trim();
+                        return /^\d+$/.test(txt); // ✅ CHỈ CHO PHÉP SỐ
+                    });
+
+                    if (options.length > 0) break;
+                    await sleep(300);
+                }
+
+                const opt = options.find(o => o.innerText.trim() === String(count));
+
+                if (opt) {
+                    log(`✅ Count: ${opt.innerText}`);
+                    await click(opt);
+                } else {
+                    log(`❌ Count option ${count} not found`);
+                    document.body.click();
+                    await sleep(300);
+                }
+            }
+
+            // ---------- 5️⃣ APPLY SETTINGS ----------
+            if (ratio) {
+                const ratioKeys =
+                    ratio === '16:9'
+                        ? ['16:9', 'ngang', 'landscape']
+                        : ['9:16', 'dọc', 'portrait', 'vertical'];
+
+                await pickOption(ratioBox, ratioKeys, 'Ratio');
+            }
+
+            if (count) {
+                await pickCountOption(countBox, count);
+            }
+
+            if (model) {
+               const modelKeys = model.includes('quality')
+                    ? ['quality', 'veo', '3.1']
+                    : ['fast', 'veo', '3.1'];
+
+                await pickOption(modelBox, modelKeys, 'Model');
+            }
+
+            // ---------- 6️⃣ CLOSE SETTINGS ----------
+            log('Close Settings');
+            await click(settingsBtn);
         }
-        
-        if (!inputEl) return { error: 'UI_ERROR: Input TextArea not found' };
 
-        log('Waiting for Input/Button Ready...');
-        for(let i=0; i<60; i++) { 
-            if (!inputEl.disabled) break;
-            await sleep(500);
-        }
+        // ================= STEP B: INPUT & GENERATE =================
+        async function inputAndGenerate(textToType) {
+            // 1️⃣ FIND TEXTAREA
+            let inputEl = null;
+            for (let i = 0; i < 20; i++) {
+                inputEl = document.querySelector('#PINHOLE_TEXT_AREA_ELEMENT_ID');
+                if (inputEl && isVisible(inputEl)) break;
+                await sleep(300);
+            }
 
-        // Input Text
-        inputEl.focus();
-        document.execCommand('selectAll', false, null);
-        document.execCommand('delete', false, null);
-        await sleep(200);
+            if (!inputEl) {
+                return { error: 'UI_ERROR: Prompt textarea not found' };
+            }
 
-        const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
-        nativeSetter.call(inputEl, textToType);
-        inputEl.dispatchEvent(new InputEvent('input', { bubbles: true }));
-        await sleep(800);
+            log('✅ Prompt textarea found');
 
-        // Find Generate Button (Relative Search)
-        // Find button closest to input in DOM hierarchy
-        let genBtn = null;
-        const potentialBtns = findAllDeep('BUTTON').concat(findAllDeep('DIV', document.body, [])).filter(b => {
-             if (!isVisible(b)) return false;
-             if (b === inputEl) return false;
-             const aria = norm(b.getAttribute('aria-label'));
-             // Exclude common tools
-             if (aria.includes('setting') || aria.includes('upload') || aria.includes('image')) return false;
-             if (aria.includes('stop') || aria.includes('cancel')) return false;
-             return true;
-        });
-        
-        // Filter those that look like send/generate buttons (icon-only or specific text)
-        // Labs generate button is usually an arrow or sparkle icon at bottom right of input container
-        genBtn = potentialBtns.find(b => {
-            const aria = norm(b.getAttribute('aria-label'));
-            return aria === 'run' || aria === 'generate' || aria === 'send prompt' || aria === 'tạo' || aria === 'gửi';
-        });
+            // 2️⃣ CLEAR & INPUT
+            inputEl.focus();
+            inputEl.value = '';
+            inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+            await sleep(200);
 
-        if (!genBtn) {
-             // Heuristic: Last button in the container of the textarea
-             let parent = inputEl.parentElement;
-             while(parent) {
-                 const kids = Array.from(parent.querySelectorAll('button, div[role="button"]')).filter(isVisible);
-                 if (kids.length > 0 && kids[kids.length-1] !== inputEl) {
-                     genBtn = kids[kids.length-1];
-                     break;
-                 }
-                 parent = parent.parentElement;
-                 if (parent === document.body) break;
-             }
-        }
+            const nativeSetter = Object.getOwnPropertyDescriptor(
+                window.HTMLTextAreaElement.prototype,
+                'value'
+            ).set;
 
-        if (genBtn) {
-            log(`Found Generate Button. Clicking...`);
+            nativeSetter.call(inputEl, textToType);
+            inputEl.dispatchEvent(new InputEvent('input', { bubbles: true }));
+            await sleep(600);
+
+            // 3️⃣ FIND GENERATE BUTTON
+            let genBtn = null;
+            for (let i = 0; i < 20; i++) {
+                const buttons = Array.from(document.querySelectorAll('button'))
+                    .filter(b => isVisible(b));
+
+                genBtn = buttons.find(b => {
+                    const icon = b.querySelector('i');
+                    return icon && icon.innerText.trim() === 'arrow_forward';
+                });
+
+                if (genBtn && !genBtn.disabled) break;
+                await sleep(300);
+            }
+
+            if (!genBtn) {
+                return { error: 'UI_ERROR: Generate button not found' };
+            }
+
+            // 4️⃣ CLICK GENERATE
+            log('🚀 Click Generate');
             genBtn.click();
-        } else {
-            return { error: 'UI_ERROR: Generate button not found' };
+
+            // 5️⃣ ⏳ WAIT UNTIL PROMPT RESET (CRITICAL)
+            log('⏳ Waiting for prompt to reset...');
+            for (let i = 0; i < 120; i++) { // tối đa ~60s
+                if (inputEl.value.trim() === '') {
+                    log('✅ Prompt reset → Ready for next scene');
+                    return { success: true };
+                }
+                await sleep(500);
+            }
+
+            return { error: 'TIMEOUT_WAIT_PROMPT_RESET' };
         }
-
-        return { success: true };
-
+        const genResult = await inputAndGenerate(textToType);
+        return genResult;
     }, prompt, aspect_ratio, model, num_outputs, needSetup, alreadySeenVideos);
 
     if (result.error) {
